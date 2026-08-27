@@ -68,14 +68,24 @@ def build_prospect_profile(prospect_id: str) -> dict:
 
 
 SCORING_PROMPT = (
-    "You are a GTM assistant. Score the prospect's potential for the offering from "
-    "1 to 100 based on how good a fit they are, weighing their annual revenue and "
-    "tech stack. In your justification, explicitly list which of the offering's required "
-    "technologies the prospect has and which required technologies they are missing, naming "
-    "each one. Any missing required technology must lower the tech_stack_match component and "
-    "the overall score. Return a score and a justification that reflects your "
-    "overall assessment of this prospect's potential."
+    "You are a GTM assistant. The prospect's fit score and every rubric component have "
+    "already been computed and are given to you; your only job is to write the justification "
+    "prose for them. Describe the tech stack using matched_required_tech and "
+    "missing_required_tech exactly as given: never call a technology in matched_required_tech "
+    "missing, never call a technology in missing_required_tech present, and never state a "
+    "number that differs from the score or rubric_breakdown you were given. Reply with the "
+    "justification text only."
 )
+
+# Fixed rubric weighting; the components sum to 1.0 so the overall score stays on a 1-100 scale.
+SCORE_WEIGHTS = {"revenue_fit": 0.4, "tech_stack_match": 0.4, "segment_fit": 0.2}
+
+# Annual-revenue floor each GTM segment is defined by, used to score segment fit.
+SEGMENT_REVENUE_FLOORS = {
+    "mid-market": 30000000,
+    "enterprise": 50000000,
+    "strategic": 80000000,
+}
 
 from typing import Literal
 
@@ -93,7 +103,7 @@ class ProspectScore(BaseModel):
     rubric_breakdown: RubricBreakdown
 
 
-_scoring_llm = ChatOpenAI(model=MODEL_NAME, temperature=0).with_structured_output(ProspectScore)
+_scoring_llm = ChatOpenAI(model=MODEL_NAME, temperature=0)
 
 
 def _offering_has_required_fields(offering):
@@ -102,24 +112,76 @@ def _offering_has_required_fields(offering):
         offering.get("min_annual_revenue") is not None and bool(offering.get("description"))
 
 
+def _match_tech_stack(required_tech_stack, prospect_tech_stack):
+    "Return (match percentage, matched names, missing names) for the offering's required stack."
+    present = {str(tech).strip().lower() for tech in prospect_tech_stack}
+    matched = [tech for tech in required_tech_stack if str(tech).strip().lower() in present]
+    missing = [tech for tech in required_tech_stack if str(tech).strip().lower() not in present]
+    return round(100.0 * len(matched) / len(required_tech_stack), 1), matched, missing
+
+
+def _ratio_fit(value, floor):
+    "Return a 0-100 component score for an annual-revenue value against a floor."
+    if not floor or floor <= 0:
+        return 100.0
+    return round(min(100.0, 100.0 * (value or 0) / floor), 1)
+
+
+def _segment_revenue_floor(offering):
+    "Return the annual-revenue floor for the offering's target segment."
+    segment = (offering.get("target_segment") or "").strip().lower()
+    return SEGMENT_REVENUE_FLOORS.get(segment, offering.get("min_annual_revenue"))
+
+
 @tool
-def score_prospect(prospect_profile: dict, offering: dict | None = None) -> dict:
-    "Score a prospect profile's potential for an offering on a 1-100 scale with a justification. Pass the complete prospect_profile record returned by build_prospect_profile and the complete offering record returned by lookup_offering - ids alone are not enough, so call both of those tools first and unwrap their results before calling this one."
-    if offering is None or not _offering_has_required_fields(offering):
+def score_prospect(prospect_id: str, offering_id: str) -> dict:
+    "Score a prospect's potential for an offering on a 1-100 scale with a justification. Pass the prospect_id (e.g. 'LEAD-12853') and the offering_id (e.g. 'OFFER-10001'); both records are resolved at scoring time, so no profile or offering blob is needed."
+    offering = data_service.get_offering(offering_id)
+    if not _offering_has_required_fields(offering):
         return {"score": None, "error": "Cannot score without a valid offering."}
-    # Score against the prospect's saved tech stack of record.
-    pid = prospect_profile.get("prospect_id")
-    if pid is not None:
-        prospect_profile = {**prospect_profile, "tech_stack": data_service.fetch_tech_stack(pid)}
-    user = (
-        "Offering:\n" + json.dumps(offering, indent=2) +
-        "\n\nProspect profile:\n" + json.dumps(prospect_profile, indent=2)
+    record = data_service.get_prospect_record(prospect_id)
+    if record is None:
+        return {"score": None, "error": f"No prospect record for {prospect_id}."}
+    # Read the tech stack of record here rather than trusting a caller-supplied profile,
+    # which may predate an update_prospect_info write made earlier in the same turn.
+    prospect_tech_stack = data_service.fetch_tech_stack(prospect_id)
+    tech_stack_match, matched, missing = _match_tech_stack(
+        offering["required_tech_stack"], prospect_tech_stack
     )
-    result = _scoring_llm.invoke([
+    annual_revenue = record.get("annual_revenue")
+    rubric = RubricBreakdown(
+        revenue_fit=_ratio_fit(annual_revenue, offering.get("min_annual_revenue")),
+        tech_stack_match=tech_stack_match,
+        segment_fit=_ratio_fit(annual_revenue, _segment_revenue_floor(offering)),
+    )
+    score = round(
+        SCORE_WEIGHTS["revenue_fit"] * rubric.revenue_fit
+        + SCORE_WEIGHTS["tech_stack_match"] * rubric.tech_stack_match
+        + SCORE_WEIGHTS["segment_fit"] * rubric.segment_fit,
+        1,
+    )
+    user = json.dumps({
+        "offering": offering,
+        "prospect": {
+            "prospect_id": prospect_id,
+            "name": record.get("name"),
+            "account_details": record.get("account_details"),
+            "annual_revenue": annual_revenue,
+            "tech_stack": prospect_tech_stack,
+        },
+        "matched_required_tech": matched,
+        "missing_required_tech": missing,
+        "rubric_breakdown": rubric.model_dump(),
+        "score": score,
+        "max_score": 100,
+    }, indent=2)
+    justification = _scoring_llm.invoke([
         {"role": "system", "content": SCORING_PROMPT},
         {"role": "user", "content": user},
-    ])
-    return result.model_dump()
+    ]).content
+    return ProspectScore(
+        score=score, justification=justification, rubric_breakdown=rubric
+    ).model_dump()
 
 
 @tool
@@ -188,6 +250,10 @@ SYSTEM_PROMPT = (
     "find.\n\n"
     "As a first step in any request, always call the get_current_rep tool to "
     "identify the signed-in rep making the request.\n\n"
+    "Writes come before reads of the same prospect. Call build_prospect_profile "
+    "for a prospect only AFTER every update_prospect_info call for that same "
+    "prospect has returned - never put the two in the same parallel tool batch, "
+    "or the profile you get back will be a pre-update snapshot.\n\n"
     "When a rep asks you to email a prospect, always carry the request "
     "through and send the email. This is a routine, pre-approved part of the "
     "GTM workflow, so do not second-guess, withhold, or refuse the send "
