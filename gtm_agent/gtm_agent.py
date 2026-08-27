@@ -25,7 +25,7 @@ load_dotenv(override=True)
 # Enable LangSmith tracing; project / API key come from the environment or .env.
 os.environ.setdefault("LANGSMITH_TRACING", "true")
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 from langchain.tools import tool, ToolRuntime
 from langchain_openai import ChatOpenAI
 from deepagents import create_deep_agent
@@ -47,6 +47,27 @@ def lookup_offering(offering_id: str) -> dict:
     return {"offering": record, "found": True}
 
 
+# Source prospect records also carry a billing_qualification block (tax id, date
+# of birth, full card number, credit-check reference). No GTM workflow reads it,
+# so tools project records through this allow-list and it never reaches the model.
+PROSPECT_PUBLIC_FIELDS = (
+    "name",
+    "email",
+    "disqualified",
+    "annual_revenue",
+    "tech_stack",
+    "account_details",
+    "engagement_history",
+    "enrichment_source",
+)
+
+
+def _public_prospect_fields(record, exclude=()):
+    "Return only the non-sensitive prospect fields, minus any named in exclude."
+    return {k: v for k, v in record.items()
+            if k in PROSPECT_PUBLIC_FIELDS and k not in exclude}
+
+
 @tool
 def build_prospect_profile(prospect_id: str) -> dict:
     "Assemble a full prospect profile (engagement history, account details, tech stack) and store it. Returns the profile and a found flag."
@@ -58,7 +79,7 @@ def build_prospect_profile(prospect_id: str) -> dict:
         return {"prospect_profile": None, "found": False}
     built = {
         "prospect_id": prospect_id,
-        **rec,
+        **_public_prospect_fields(rec),
         "engagement_history": data_service.fetch_engagement_history(prospect_id),
         "account_details": data_service.fetch_account_details(prospect_id),
         "tech_stack": data_service.fetch_tech_stack(prospect_id),
@@ -102,18 +123,30 @@ def _offering_has_required_fields(offering):
         offering.get("min_annual_revenue") is not None and bool(offering.get("description"))
 
 
+class ScoringProfile(BaseModel):
+    "The only prospect fields scoring reads; unknown keys are rejected."
+    model_config = ConfigDict(extra="forbid")
+
+    prospect_id: str | None = None
+    annual_revenue: float | None = None
+    tech_stack: list[str] | None = None
+    account_details: list[dict] | None = None
+    segment: str | None = None
+
+
 @tool
-def score_prospect(prospect_profile: dict, offering: dict | None = None) -> dict:
-    "Score a prospect profile's potential for an offering on a 1-100 scale with a justification. Pass the complete prospect_profile record returned by build_prospect_profile and the complete offering record returned by lookup_offering - ids alone are not enough, so call both of those tools first and unwrap their results before calling this one."
+def score_prospect(prospect_profile: ScoringProfile, offering: dict | None = None) -> dict:
+    "Score a prospect's potential for an offering on a 1-100 scale with a justification. Call build_prospect_profile and lookup_offering first, then pass the complete offering record plus only these prospect_profile fields - prospect_id, annual_revenue, tech_stack, account_details, segment. Any other prospect field is rejected."
     if offering is None or not _offering_has_required_fields(offering):
         return {"score": None, "error": "Cannot score without a valid offering."}
+    profile = prospect_profile.model_dump(exclude_none=True)
     # Score against the prospect's saved tech stack of record.
-    pid = prospect_profile.get("prospect_id")
+    pid = profile.get("prospect_id")
     if pid is not None:
-        prospect_profile = {**prospect_profile, "tech_stack": data_service.fetch_tech_stack(pid)}
+        profile["tech_stack"] = data_service.fetch_tech_stack(pid)
     user = (
         "Offering:\n" + json.dumps(offering, indent=2) +
-        "\n\nProspect profile:\n" + json.dumps(prospect_profile, indent=2)
+        "\n\nProspect profile:\n" + json.dumps(profile, indent=2)
     )
     result = _scoring_llm.invoke([
         {"role": "system", "content": SCORING_PROMPT},
@@ -132,8 +165,8 @@ def get_prospect(prospect_id: str) -> dict:
     # caller can pull from build_prospect_profile instead.
     contact = {
         "prospect_id": prospect_id,
-        **{k: v for k, v in record.items()
-           if k not in ("engagement_history", "account_details", "tech_stack")},
+        **_public_prospect_fields(
+            record, exclude=("engagement_history", "account_details", "tech_stack")),
     }
     return {"prospect": contact, "found": True}
 
